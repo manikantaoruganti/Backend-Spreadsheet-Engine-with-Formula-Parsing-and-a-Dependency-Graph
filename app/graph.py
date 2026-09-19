@@ -1,135 +1,148 @@
 from collections import defaultdict, deque
 from typing import Dict, Set, List, Optional
+from app.exceptions import CircularRuleDependencyError
 
-class CycleError(Exception):
-    """Custom exception for cycle detection."""
-    def __init__(self, message: str, cycle_path: List[str]):
-        super().__init__(message)
-        self.cycle_path = cycle_path
-
-class DependencyGraph:
+class RuleDependencyGraph:
     """
-    Manages cell dependencies and dependents, detects cycles, and performs topological sorting.
+    Manages Rule dependencies, detects cycles in policies, and performs topological sorting
+    for rule evaluation order.
     """
     def __init__(self):
-        # cell_id -> set of cell_ids it depends on
+        # rule_id -> set of rule_ids it depends on
         self.dependencies: Dict[str, Set[str]] = defaultdict(set)
-        # cell_id -> set of cell_ids that depend on it
+        # rule_id -> set of rule_ids that depend on it
         self.dependents: Dict[str, Set[str]] = defaultdict(set)
+        # All tracked nodes
+        self.nodes: Set[str] = set()
 
-    def add_dependencies(self, cell_id: str, new_deps: Set[str]) -> Optional[List[str]]:
+    def clear(self):
+        self.dependencies.clear()
+        self.dependents.clear()
+        self.nodes.clear()
+
+    def add_rule(self, rule_id: str, depends_on: Set[str]):
         """
-        Adds new dependencies for a cell, removing old ones, and checks for cycles.
-        Returns the cycle path if a cycle is detected, otherwise None.
+        Adds a rule and its dependencies to the graph.
         """
-        old_deps = self.dependencies[cell_id].copy()
-        
-        # Remove old dependencies
+        self.nodes.add(rule_id)
+        # Remove old dependencies for rule_id
+        old_deps = self.dependencies[rule_id].copy()
         for dep in old_deps:
-            self.dependents[dep].discard(cell_id)
+            self.dependents[dep].discard(rule_id)
         
         # Add new dependencies
-        self.dependencies[cell_id] = new_deps
-        for dep in new_deps:
-            self.dependents[dep].add(cell_id)
+        self.dependencies[rule_id] = set(depends_on)
+        for dep in depends_on:
+            self.nodes.add(dep)
+            self.dependents[dep].add(rule_id)
 
-        # Check for cycles
-        cycle_path = self._detect_cycle(cell_id)
-        if cycle_path:
-            return cycle_path
-        return None
-
-    def remove_cell(self, cell_id: str):
-        """Removes a cell and all its associated dependencies/dependents from the graph."""
-        for dep in self.dependencies[cell_id]:
-            self.dependents[dep].discard(cell_id)
-        del self.dependencies[cell_id]
-
-        if cell_id in self.dependents:
-            del self.dependents[cell_id]
-        
-        for other_cell_id in list(self.dependencies.keys()):
-            self.dependencies[other_cell_id].discard(cell_id)
-
-    def _detect_cycle(self, start_node: str) -> Optional[List[str]]:
+    def remove_rule(self, rule_id: str):
         """
-        Performs DFS to detect a cycle starting from a given node.
-        Returns the cycle path as a list of cell_ids if a cycle is found, None otherwise.
+        Removes a rule and its associated dependencies/dependents from the graph.
         """
-        visited_dfs: Set[str] = set()
-        recursion_stack_dfs: Set[str] = set()
+        if rule_id in self.nodes:
+            self.nodes.remove(rule_id)
         
-        def check_path_dfs(node: str, current_path: List[str]) -> Optional[List[str]]:
-            visited_dfs.add(node)
-            recursion_stack_dfs.add(node)
-            current_path.append(node)
+        for dep in self.dependencies[rule_id]:
+            self.dependents[dep].discard(rule_id)
+        if rule_id in self.dependencies:
+            del self.dependencies[rule_id]
+        
+        if rule_id in self.dependents:
+            del self.dependents[rule_id]
+            
+        for other_id in list(self.dependencies.keys()):
+            self.dependencies[other_id].discard(rule_id)
+
+    def detect_cycle(self) -> Optional[List[str]]:
+        """
+        Checks for cycles across the entire dependency graph.
+        Returns cycle path as List[str] if found, None otherwise.
+        """
+        visited: Set[str] = set()
+        recursion_stack: Set[str] = set()
+
+        def dfs(node: str, path: List[str]) -> Optional[List[str]]:
+            visited.add(node)
+            recursion_stack.add(node)
+            path.append(node)
 
             for neighbor in self.dependencies[node]:
-                if neighbor in recursion_stack_dfs:
-                    # Cycle detected! The cycle path is from 'neighbor' back to 'neighbor'
-                    cycle_start_index = current_path.index(neighbor)
-                    return current_path[cycle_start_index:] + [neighbor]
-                if neighbor not in visited_dfs:
-                    cycle = check_path_dfs(neighbor, current_path)
+                if neighbor in recursion_stack:
+                    # Cycle detected!
+                    idx = path.index(neighbor)
+                    return path[idx:] + [neighbor]
+                if neighbor not in visited:
+                    cycle = dfs(neighbor, path)
                     if cycle:
                         return cycle
-            
-            current_path.pop()
-            recursion_stack_dfs.remove(node)
+
+            path.pop()
+            recursion_stack.remove(node)
             return None
-        
-        return check_path_dfs(start_node, [])
 
-    def get_all_cycle_nodes(self, start_node: str) -> Set[str]:
-        """
-        Returns all nodes involved in a cycle starting from start_node.
-        Useful to mark #CYCLE! for all affected cells.
-        """
-        cycle_path = self._detect_cycle(start_node)
-        if not cycle_path:
-            return set()
-        return set(cycle_path)
+        for node in list(self.nodes):
+            if node not in visited:
+                cycle = dfs(node, [])
+                if cycle:
+                    return cycle
+        return None
 
-    def get_downstream_dependents(self, cell_id: str) -> Set[str]:
+    def validate_no_cycles(self):
         """
-        Finds all cells that are directly or indirectly dependent on cell_id.
-        Uses BFS to traverse the 'dependents' graph.
+        Validates that there are no circular dependencies in the policy graph.
+        Raises CircularRuleDependencyError if a cycle exists.
         """
-        affected_cells: Set[str] = set()
-        q = deque([cell_id])
-        
+        cycle = self.detect_cycle()
+        if cycle:
+            raise CircularRuleDependencyError(cycle=cycle)
+
+    def get_downstream_dependents(self, rule_id: str) -> Set[str]:
+        """
+        Finds all rules directly or indirectly dependent on rule_id.
+        """
+        affected: Set[str] = set()
+        q = deque([rule_id])
         while q:
-            current_cell = q.popleft()
-            if current_cell in affected_cells:
+            curr = q.popleft()
+            if curr in affected:
                 continue
-            
-            affected_cells.add(current_cell)
-            q.extend(self.dependents[current_cell])
-        
-        return affected_cells
+            affected.add(curr)
+            q.extend(self.dependents[curr])
+        return affected
 
-    def topological_sort(self, nodes: Set[str]) -> List[str]:
+    def topological_sort(self, subset_nodes: Optional[Set[str]] = None) -> List[str]:
         """
-        Performs a topological sort on a subset of nodes.
-        Returns the nodes in an order suitable for recalculation.
-        Assumes no cycles exist within the subset of nodes.
+        Performs a topological sort on rules so dependencies are evaluated before dependent rules.
         """
+        nodes_to_sort = subset_nodes if subset_nodes is not None else set(self.nodes)
         in_degree: Dict[str, int] = defaultdict(int)
-        
-        for node in nodes:
-            in_degree[node] = len(self.dependencies[node].intersection(nodes))
 
-        q = deque([node for node in nodes if in_degree[node] == 0])
+        for node in nodes_to_sort:
+            # Count how many dependencies of 'node' are in 'nodes_to_sort'
+            in_degree[node] = len(self.dependencies[node].intersection(nodes_to_sort))
+
+        # Queue nodes with 0 in-degree (no dependencies)
+        q = deque([node for node in nodes_to_sort if in_degree[node] == 0])
         sorted_list: List[str] = []
 
         while q:
-            current_node = q.popleft()
-            sorted_list.append(current_node)
+            curr = q.popleft()
+            sorted_list.append(curr)
 
-            for dependent_node in self.dependents[current_node]:
-                if dependent_node in nodes:
-                    in_degree[dependent_node] -= 1
-                    if in_degree[dependent_node] == 0:
-                        q.append(dependent_node)
-        
+            for dependent in self.dependents[curr]:
+                if dependent in nodes_to_sort:
+                    in_degree[dependent] -= 1
+                    if in_degree[dependent] == 0:
+                        q.append(dependent)
+
+        # If sorted_list doesn't contain all nodes, there's a cycle
+        if len(sorted_list) < len(nodes_to_sort):
+            cycle = self.detect_cycle()
+            if cycle:
+                raise CircularRuleDependencyError(cycle=cycle)
+            # Fallback if any unvisited nodes remain
+            remaining = [n for n in nodes_to_sort if n not in sorted_list]
+            sorted_list.extend(remaining)
+
         return sorted_list

@@ -1,75 +1,366 @@
-from typing import List, Union, Dict, Any
-from app.utils import is_error_value
+import re
+from typing import Dict, Any, List, Optional, Union, Tuple
+from app.models import Rule, DecisionEvidence
+from app.exceptions import InvalidOperatorError, InvalidRuleError, MissingInputFieldError
+from app.parser import RuleParser
 
-class Evaluator:
+class RuleEvaluator:
     """
-    Evaluates a formula in Reverse Polish Notation (RPN).
-    Handles arithmetic operations, cell references, and error propagation.
+    Deterministic rule evaluation engine that computes decision evidence and detailed explanations.
     """
 
-    def evaluate_rpn(self, rpn_tokens: List[Any], cell_values: Dict[str, Union[str, int, float]]) -> Union[str, int, float]:
+    VALID_OPERATORS = {"==", "=", "!=", ">=", "<=", ">", "<", "IN", "NOT_IN", "NOT IN"}
+
+    @classmethod
+    def evaluate_rule(
+        cls,
+        rule: Rule,
+        case_data: Dict[str, Any],
+        evaluated_rules: Dict[str, bool],
+        evaluated_evidence: Dict[str, DecisionEvidence]
+    ) -> DecisionEvidence:
         """
-        Evaluates an RPN token list using a stack.
-        `cell_values` is a map of cell_id -> computed_value.
+        Evaluates a single rule against case input data and previously evaluated rules.
         """
+        if not rule.enabled:
+            return DecisionEvidence(
+                ruleId=rule.id,
+                ruleName=rule.name,
+                inputField=rule.field,
+                actualValue=None,
+                actual=None,
+                operator=rule.operator,
+                expectedValue=rule.expectedValue,
+                expected=rule.expectedValue,
+                passed=True,
+                result="PASSED",
+                reason="Rule is disabled (skipped)"
+            )
 
-        stack: List[Union[int, float, str]] = []
+        # 1. Simple Rule with explicitly defined field, operator, expectedValue
+        if rule.field and rule.operator is not None:
+            return cls._evaluate_simple_rule(rule, case_data)
 
-        for token in rpn_tokens:
-            if isinstance(token, (int, float)):
-                stack.append(token)
+        # 2. Expression Rule (or rule with expression string)
+        if rule.expression and rule.expression.strip():
+            return cls._evaluate_expression_rule(rule, case_data, evaluated_rules, evaluated_evidence)
 
-            elif isinstance(token, str) and token in {'+', '-', '*', '/'}:
-                if len(stack) < 2:
-                    return "#REF!"  # Malformed RPN or insufficient operands
+        # 3. Rule depending strictly on other rules (e.g., dependsOn without expression)
+        if rule.dependsOn:
+            return cls._evaluate_dependent_rule(rule, evaluated_rules, evaluated_evidence)
 
-                operand2 = stack.pop()
-                operand1 = stack.pop()
+        # Fallback if rule has no criteria
+        return DecisionEvidence(
+            ruleId=rule.id,
+            ruleName=rule.name,
+            inputField=None,
+            actualValue=None,
+            actual=None,
+            operator=None,
+            expectedValue=None,
+            expected=None,
+            passed=True,
+            result="PASSED",
+            reason="Rule has no conditional expressions (default pass)"
+        )
 
-                # Propagate errors immediately if operands are errors
-                if is_error_value(operand1):
-                    return operand1
-                if is_error_value(operand2):
-                    return operand2
+    @classmethod
+    def _evaluate_simple_rule(cls, rule: Rule, case_data: Dict[str, Any]) -> DecisionEvidence:
+        field = rule.field
+        op = rule.operator.strip().upper() if rule.operator else "=="
+        expected = rule.expectedValue
 
-                if not isinstance(operand1, (int, float)) or not isinstance(operand2, (int, float)):
-                    return "#REF!"  # Operands must be numbers for arithmetic
+        if field not in case_data:
+            return DecisionEvidence(
+                ruleId=rule.id,
+                ruleName=rule.name,
+                inputField=field,
+                actualValue=None,
+                actual=None,
+                operator=op,
+                expectedValue=expected,
+                expected=expected,
+                passed=False,
+                result="FAILED",
+                reason=f"Field '{field}' is missing in input case data"
+            )
 
-                if token == '+':
-                    stack.append(operand1 + operand2)
-                elif token == '-':
-                    stack.append(operand1 - operand2)
-                elif token == '*':
-                    stack.append(operand1 * operand2)
-                elif token == '/':
-                    if operand2 == 0:
-                        return "#DIV/0!"
-                    stack.append(operand1 / operand2)
+        actual = case_data[field]
+        passed, reason = cls.compare_values(actual, op, expected, field_name=field)
 
-            elif isinstance(token, str):  # Must be a cell reference
-                if token not in cell_values:
-                    return "#REF!"  # Reference to a non-existent cell
+        return DecisionEvidence(
+            ruleId=rule.id,
+            ruleName=rule.name,
+            inputField=field,
+            actualValue=actual,
+            actual=actual,
+            operator=op,
+            expectedValue=expected,
+            expected=expected,
+            passed=passed,
+            result="PASSED" if passed else "FAILED",
+            reason=reason
+        )
 
-                ref_value = cell_values[token]
+    @classmethod
+    def _evaluate_expression_rule(
+        cls,
+        rule: Rule,
+        case_data: Dict[str, Any],
+        evaluated_rules: Dict[str, bool],
+        evaluated_evidence: Dict[str, DecisionEvidence]
+    ) -> DecisionEvidence:
+        expr = rule.expression.strip()
 
-                if is_error_value(ref_value):
-                    return ref_value  # Propagate error from referenced cell
+        # Check if expression is a simple comparison like "annualIncome <= 250000"
+        try:
+            parsed = RuleParser.parse_simple_expression(expr)
+            field = parsed["field"]
+            op = parsed["operator"]
+            expected = parsed["expectedValue"]
 
-                if isinstance(ref_value, (int, float)):
-                    stack.append(ref_value)
-                else:
-                    return "#REF!"  # Non-numeric value in arithmetic
-
+            if field in case_data:
+                actual = case_data[field]
+                passed, reason = cls.compare_values(actual, op, expected, field_name=field)
+                return DecisionEvidence(
+                    ruleId=rule.id,
+                    ruleName=rule.name,
+                    inputField=field,
+                    actualValue=actual,
+                    actual=actual,
+                    operator=op,
+                    expectedValue=expected,
+                    expected=expected,
+                    passed=passed,
+                    result="PASSED" if passed else "FAILED",
+                    reason=reason
+                )
+            elif field in evaluated_rules:
+                actual = evaluated_rules[field]
+                passed, reason = cls.compare_values(actual, op, expected, field_name=field)
+                return DecisionEvidence(
+                    ruleId=rule.id,
+                    ruleName=rule.name,
+                    inputField=field,
+                    actualValue=actual,
+                    actual=actual,
+                    operator=op,
+                    expectedValue=expected,
+                    expected=expected,
+                    passed=passed,
+                    result="PASSED" if passed else "FAILED",
+                    reason=reason
+                )
             else:
-                return "#REF!"  # Unknown token type
+                return DecisionEvidence(
+                    ruleId=rule.id,
+                    ruleName=rule.name,
+                    inputField=field,
+                    actualValue=None,
+                    actual=None,
+                    operator=op,
+                    expectedValue=expected,
+                    expected=expected,
+                    passed=False,
+                    result="FAILED",
+                    reason=f"Field '{field}' is missing in input case data"
+                )
+        except Exception:
+            pass  # Not a simple binary expression, try compound/logical parsing below
 
-        if len(stack) != 1:
-            return "#REF!"  # Malformed RPN, too many/few operands/operators
+        # Compound expression evaluation (e.g. "R1 AND R2", "income <= 250000 AND cgpa >= 7.5")
+        passed, reason, primary_field, actual_val, op_val, exp_val = cls._evaluate_compound_expression(
+            rule, expr, case_data, evaluated_rules, evaluated_evidence
+        )
 
-        result = stack[0]
+        return DecisionEvidence(
+            ruleId=rule.id,
+            ruleName=rule.name,
+            inputField=primary_field or rule.field,
+            actualValue=actual_val,
+            actual=actual_val,
+            operator=op_val or rule.operator,
+            expectedValue=exp_val or rule.expectedValue,
+            expected=exp_val or rule.expectedValue,
+            passed=passed,
+            result="PASSED" if passed else "FAILED",
+            reason=reason
+        )
 
-        # Convert float results that are whole numbers to int
-        if isinstance(result, float) and result.is_integer():
-            return int(result)
+    @classmethod
+    def _evaluate_dependent_rule(
+        cls,
+        rule: Rule,
+        evaluated_rules: Dict[str, bool],
+        evaluated_evidence: Dict[str, DecisionEvidence]
+    ) -> DecisionEvidence:
+        deps = rule.dependsOn
+        all_passed = True
+        reasons = []
 
-        return result
+        for dep_id in deps:
+            dep_pass = evaluated_rules.get(dep_id, False)
+            dep_ev = evaluated_evidence.get(dep_id)
+            dep_name = dep_ev.ruleName if dep_ev else dep_id
+            if not dep_pass:
+                all_passed = False
+                reasons.append(f"Dependent rule '{dep_name}' FAILED")
+            else:
+                reasons.append(f"Dependent rule '{dep_name}' PASSED")
+
+        result_reason = "All dependent rules passed" if all_passed else "; ".join(reasons)
+        return DecisionEvidence(
+            ruleId=rule.id,
+            ruleName=rule.name,
+            inputField=None,
+            actualValue=None,
+            actual=None,
+            operator="AND",
+            expectedValue=True,
+            expected=True,
+            passed=all_passed,
+            result="PASSED" if all_passed else "FAILED",
+            reason=result_reason
+        )
+
+    @classmethod
+    def _evaluate_compound_expression(
+        cls,
+        rule: Rule,
+        expr: str,
+        case_data: Dict[str, Any],
+        evaluated_rules: Dict[str, bool],
+        evaluated_evidence: Dict[str, DecisionEvidence]
+    ) -> Tuple[bool, str, Optional[str], Any, Optional[str], Any]:
+        """
+        Evaluates compound expressions containing AND, OR, NOT operators.
+        Returns (passed, reason, input_field, actual_value, operator, expected_value)
+        """
+        # Replace rule references with boolean outcomes
+        tokens = re.split(r'(\bAND\b|\bOR\b|\bNOT\b|\&\&|\|\||\!|\(|\))', expr, flags=re.IGNORECASE)
+        processed_parts = []
+        details = []
+        primary_field = None
+        actual_val = None
+        op_val = None
+        exp_val = None
+
+        for token in tokens:
+            stripped = token.strip()
+            if not stripped:
+                continue
+            if stripped.upper() in {"AND", "OR", "NOT", "&&", "||", "!", "(", ")"}:
+                processed_parts.append(stripped.upper())
+            elif stripped in evaluated_rules:
+                res = evaluated_rules[stripped]
+                processed_parts.append(str(res))
+                ev = evaluated_evidence.get(stripped)
+                name = ev.ruleName if ev else stripped
+                details.append(f"{name}: {'PASSED' if res else 'FAILED'}")
+            else:
+                # Try evaluating as simple condition
+                try:
+                    parsed = RuleParser.parse_simple_expression(stripped)
+                    f_name = parsed["field"]
+                    f_op = parsed["operator"]
+                    f_exp = parsed["expectedValue"]
+                    primary_field = primary_field or f_name
+                    op_val = op_val or f_op
+                    exp_val = exp_val or f_exp
+
+                    if f_name in case_data:
+                        act = case_data[f_name]
+                        actual_val = actual_val or act
+                        sub_pass, sub_reason = cls.compare_values(act, f_op, f_exp, field_name=f_name)
+                        processed_parts.append(str(sub_pass))
+                        details.append(sub_reason)
+                    else:
+                        processed_parts.append("False")
+                        details.append(f"Field '{f_name}' missing")
+                except Exception:
+                    # Identifier variable or raw bool
+                    if stripped.lower() in ('true', 'false'):
+                        processed_parts.append(stripped.capitalize())
+                    elif stripped in case_data:
+                        val = bool(case_data[stripped])
+                        processed_parts.append(str(val))
+                        details.append(f"{stripped}={case_data[stripped]}")
+                    else:
+                        processed_parts.append("False")
+                        details.append(f"Unknown token '{stripped}'")
+
+        # Evaluate python boolean string safety
+        eval_str = " ".join(processed_parts)
+        eval_str = eval_str.replace("AND", "and").replace("OR", "or").replace("NOT", "not")
+        eval_str = eval_str.replace("&&", "and").replace("||", "or").replace("!", "not ")
+
+        try:
+            passed = bool(eval(eval_str, {"__builtins__": None}, {}))
+        except Exception:
+            passed = False
+            details.append(f"Failed to evaluate expression syntax: {expr}")
+
+        if passed:
+            reason = f"Expression '{expr}' evaluated to true"
+        else:
+            reason = f"Expression '{expr}' evaluated to false ({'; '.join(details)})"
+
+        return passed, reason, primary_field, actual_val, op_val, exp_val
+
+    @classmethod
+    def compare_values(cls, actual: Any, operator: str, expected: Any, field_name: str = "") -> Tuple[bool, str]:
+        """
+        Executes a deterministic comparison between actual and expected values.
+        """
+        op = operator.upper().strip()
+        if op == "=":
+            op = "=="
+
+        if op not in cls.VALID_OPERATORS:
+            raise InvalidOperatorError(operator)
+
+        # Normalize number types if both numeric
+        if isinstance(actual, (int, float)) and isinstance(expected, (int, float)):
+            actual_num = float(actual)
+            expected_num = float(expected)
+        else:
+            actual_num = actual
+            expected_num = expected
+
+        try:
+            if op == "==":
+                passed = (actual == expected)
+            elif op == "!=":
+                passed = (actual != expected)
+            elif op == ">":
+                passed = (actual_num > expected_num)
+            elif op == ">=":
+                passed = (actual_num >= expected_num)
+            elif op == "<":
+                passed = (actual_num < expected_num)
+            elif op == "<=":
+                passed = (actual_num <= expected_num)
+            elif op == "IN":
+                if isinstance(expected, (list, tuple, set)):
+                    passed = actual in expected
+                elif isinstance(expected, str):
+                    passed = str(actual) in expected
+                else:
+                    passed = False
+            elif op in ("NOT_IN", "NOT IN"):
+                if isinstance(expected, (list, tuple, set)):
+                    passed = actual not in expected
+                elif isinstance(expected, str):
+                    passed = str(actual) not in expected
+                else:
+                    passed = True
+            else:
+                passed = False
+        except Exception as e:
+            return False, f"Comparison error ({actual} {op} {expected}): {str(e)}"
+
+        status_str = "true" if passed else "false"
+        field_prefix = f"For field '{field_name}': " if field_name else ""
+        reason = f"{field_prefix}{actual} {op} {expected} is {status_str}"
+
+        return passed, reason

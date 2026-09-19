@@ -1,0 +1,105 @@
+{
+  "tables": [
+    {
+      "name_env_variable": "DYNAMODB_POLICIES_TABLE",
+      "default_table_name": "ruleflow-policies",
+      "partition_key": {
+        "name": "id",
+        "type": "S"
+      },
+      "sort_key": null,
+      "billing_mode": "PAY_PER_REQUEST",
+      "attributes": [
+        "id (String)",
+        "name (String)",
+        "description (String)",
+        "version (Number)",
+        "status (String)",
+        "rules (List of Objects)",
+        "createdAt (String)",
+        "updatedAt (String)"
+      ]
+    },
+    {
+      "name_env_variable": "DYNAMODB_DECISIONS_TABLE",
+      "default_table_name": "ruleflow-decisions",
+      "partition_key": {
+        "name": "id",
+        "type": "S"
+      },
+      "sort_key": null,
+      "billing_mode": "PAY_PER_REQUEST",
+      "attributes": [
+        "id (String)",
+        "policyId (String)",
+        "policyVersion (Number)",
+        "caseId (String)",
+        "decision (String: ELIGIBLE | NOT_ELIGIBLE)",
+        "evaluatedAt (String)",
+        "passedRules (Number)",
+        "failedRules (Number)",
+        "rules (List of Objects)",
+        "evidence (List of Objects)"
+      ]
+    },
+    {
+      "name_env_variable": "DYNAMODB_AUDIT_TABLE",
+      "default_table_name": "ruleflow-audit",
+      "partition_key": {
+        "name": "id",
+        "type": "S"
+      },
+      "sort_key": null,
+      "billing_mode": "PAY_PER_REQUEST",
+      "attributes": [
+        "id (String)",
+        "policyId (String)",
+        "caseId (String)",
+        "decisionId (String)",
+        "action (String)",
+        "timestamp (String)",
+        "metadata (Map)"
+      ]
+    },
+    {
+      "name_env_variable": "DYNAMODB_RULES_TABLE",
+      "default_table_name": "ruleflow-rules",
+      "partition_key": {
+        "name": "id",
+        "type": "S"
+      },
+      "sort_key": null,
+      "billing_mode": "PAY_PER_REQUEST",
+      "attributes": [
+        "id (String)",
+        "policyId (String)",
+        "name (String)",
+        "description (String)",
+        "expression (String)",
+        "operator (String)",
+        "field (String)",
+        "expectedValue (Any)",
+        "ruleType (String)",
+        "dependsOn (List of Strings)",
+        "priority (Number)",
+        "enabled (Boolean)"
+      ]
+    },
+    {
+      "name_env_variable": "DYNAMODB_CASES_TABLE",
+      "default_table_name": "ruleflow-cases",
+      "partition_key": {
+        "name": "id",
+        "type": "S"
+      },
+      "sort_key": null,
+      "billing_mode": "PAY_PER_REQUEST",
+      "attributes": [
+        "id (String)",
+        "policyId (String)",
+        "inputData (Map)",
+        "createdAt (String)"
+      ]
+    }
+  ]
+}
